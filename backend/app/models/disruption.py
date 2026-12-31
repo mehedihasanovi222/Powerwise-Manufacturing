@@ -82,7 +82,11 @@ class GridDisruptionEvent(UUIDPrimaryKeyMixin, TimestampMixin, SoftArchiveMixin,
     )
     source_energy_record_id: Mapped[str | None] = mapped_column(
         String(36),
-        ForeignKey("energy_records.id", ondelete="SET NULL"),
+        ForeignKey(
+            "energy_records.id",
+            name="fk_grid_disruption_events_source_energy_record_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
     created_by_user_id: Mapped[str | None] = mapped_column(
@@ -133,7 +137,11 @@ class DisruptionInvestigation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     disruption_event_id: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("grid_disruption_events.id", ondelete="RESTRICT"),
+        ForeignKey(
+            "grid_disruption_events.id",
+            name="fk_disruption_investigations_disruption_event_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
     )
     assigned_to_user_id: Mapped[str | None] = mapped_column(
@@ -185,7 +193,11 @@ class BackupEnergyLog(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     disruption_event_id: Mapped[str | None] = mapped_column(
         String(36),
-        ForeignKey("grid_disruption_events.id", ondelete="SET NULL"),
+        ForeignKey(
+            "grid_disruption_events.id",
+            name="fk_backup_energy_logs_disruption_event_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
     source_dataset_id: Mapped[str | None] = mapped_column(

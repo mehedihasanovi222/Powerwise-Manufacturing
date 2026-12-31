@@ -582,7 +582,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_grid_disruption_events_organization_id_organizations", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["facility_id"], ["facilities.id"], name="fk_grid_disruption_events_facility_id_facilities", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["source_dataset_id"], ["datasets.id"], name="fk_grid_disruption_events_source_dataset_id_datasets", ondelete="SET NULL"),
-        sa.ForeignKeyConstraint(["source_energy_record_id"], ["energy_records.id"], name="fk_grid_disruption_events_source_energy_record_id_energy_records", ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(["source_energy_record_id"], ["energy_records.id"], name="fk_grid_disruption_events_source_energy_record_id", ondelete="SET NULL"),
         sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], name="fk_grid_disruption_events_created_by_user_id_users", ondelete="SET NULL"),
         sa.CheckConstraint(_in_values("event_type", ("planned_outage", "unplanned_outage", "load_shedding", "voltage_sag", "frequency_instability", "utility_curtailment")), name="ck_grid_disruption_events_event_type_valid"),
         sa.CheckConstraint(_in_values("severity", ("low", "medium", "high", "critical")), name="ck_grid_disruption_events_severity_valid"),
@@ -612,7 +612,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name="pk_disruption_investigations"),
         sa.ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_disruption_investigations_organization_id_organizations", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["facility_id"], ["facilities.id"], name="fk_disruption_investigations_facility_id_facilities", ondelete="RESTRICT"),
-        sa.ForeignKeyConstraint(["disruption_event_id"], ["grid_disruption_events.id"], name="fk_disruption_investigations_disruption_event_id_grid_disruption_events", ondelete="RESTRICT"),
+        sa.ForeignKeyConstraint(["disruption_event_id"], ["grid_disruption_events.id"], name="fk_disruption_investigations_disruption_event_id", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["assigned_to_user_id"], ["users.id"], name="fk_disruption_investigations_assigned_to_user_id_users", ondelete="SET NULL"),
         sa.CheckConstraint(_in_values("status", ("open", "in_progress", "resolved", "closed")), name="ck_disruption_investigations_status_valid"),
     )
@@ -647,7 +647,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_backup_energy_logs_organization_id_organizations", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["facility_id"], ["facilities.id"], name="fk_backup_energy_logs_facility_id_facilities", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["energy_source_id"], ["energy_sources.id"], name="fk_backup_energy_logs_energy_source_id_energy_sources", ondelete="SET NULL"),
-        sa.ForeignKeyConstraint(["disruption_event_id"], ["grid_disruption_events.id"], name="fk_backup_energy_logs_disruption_event_id_grid_disruption_events", ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(["disruption_event_id"], ["grid_disruption_events.id"], name="fk_backup_energy_logs_disruption_event_id", ondelete="SET NULL"),
         sa.ForeignKeyConstraint(["source_dataset_id"], ["datasets.id"], name="fk_backup_energy_logs_source_dataset_id_datasets", ondelete="SET NULL"),
         sa.ForeignKeyConstraint(["source_energy_record_id"], ["energy_records.id"], name="fk_backup_energy_logs_source_energy_record_id_energy_records", ondelete="SET NULL"),
         sa.ForeignKeyConstraint(["recorded_by_user_id"], ["users.id"], name="fk_backup_energy_logs_recorded_by_user_id_users", ondelete="SET NULL"),
@@ -1058,8 +1058,8 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name="pk_business_impact_comparisons"),
         sa.ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_business_impact_comparisons_organization_id_organizations", ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["schedule_run_id"], ["schedule_runs.id"], name="fk_business_impact_comparisons_schedule_run_id_schedule_runs", ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["baseline_alternative_id"], ["schedule_alternatives.id"], name="fk_business_impact_comparisons_baseline_alternative_id_schedule_alternatives", ondelete="SET NULL"),
-        sa.ForeignKeyConstraint(["recommended_alternative_id"], ["schedule_alternatives.id"], name="fk_business_impact_comparisons_recommended_alternative_id_schedule_alternatives", ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(["baseline_alternative_id"], ["schedule_alternatives.id"], name="fk_business_impact_comparisons_baseline_alt_id", ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(["recommended_alternative_id"], ["schedule_alternatives.id"], name="fk_business_impact_comparisons_recommended_alt_id", ondelete="SET NULL"),
         sa.CheckConstraint("NOT is_realized_actual", name="ck_business_impact_comparisons_not_realized_actual"),
     )
     op.create_index("ix_business_impact_comparisons_organization_id", "business_impact_comparisons", ["organization_id"])

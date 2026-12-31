@@ -264,12 +264,20 @@ class BusinessImpactComparison(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     baseline_alternative_id: Mapped[str | None] = mapped_column(
         String(36),
-        ForeignKey("schedule_alternatives.id", ondelete="SET NULL"),
+        ForeignKey(
+            "schedule_alternatives.id",
+            name="fk_business_impact_comparisons_baseline_alt_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
     recommended_alternative_id: Mapped[str | None] = mapped_column(
         String(36),
-        ForeignKey("schedule_alternatives.id", ondelete="SET NULL"),
+        ForeignKey(
+            "schedule_alternatives.id",
+            name="fk_business_impact_comparisons_recommended_alt_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
 
