@@ -1,7 +1,7 @@
 # PowerWise
-**Demo Login Email:**mehedihasanovi222@gmail.com
+**Demo Login Email:mehedihasanovi222@gmail.com
 
-**Demo Login Password:**@#mehedihovi222@#
+**Demo Login Password:#@mehedihovi222@#
 
 Act as a senior software architect, full-stack engineer, ML engineer, technical documentation specialist, and hackathon submission reviewer.
 
