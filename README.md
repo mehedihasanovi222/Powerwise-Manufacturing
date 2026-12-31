@@ -1,4 +1,7 @@
 # Task: Complete Repository Audit and Professional README.md for PowerWise
+**Demo Login Email:**mehedihasanovi22@gmail.com
+
+**Demo Login Password:** mehedihovi
 
 Act as a senior software architect, full-stack engineer, ML engineer, technical documentation specialist, and hackathon submission reviewer.
 
@@ -22,9 +25,6 @@ Use the following project identity:
 
 **Live Application:** https://powerwise-manufacturings.vercel.app
 
-**Backend API:** https://powerwise-api-orab.onrender.com
-
-**API Documentation:** https://powerwise-api-orab.onrender.com/api/v1/docs
 
 **GitHub Repository:** https://github.com/mehedihasanovi222/Powerwise-Manufacturing
 
@@ -408,9 +408,7 @@ Include these fields exactly as placeholders:
 
 **Live Application:** https://powerwise-manufacturings.vercel.app
 
-**Demo Login Email:** [ADD DEMO EMAIL HERE]
 
-**Demo Login Password:** [ADD DEMO PASSWORD HERE]
 
 **User Role:** [ADD VERIFIED DEMO ROLE HERE]
 
