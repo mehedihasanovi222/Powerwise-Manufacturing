@@ -1,0 +1,26 @@
+# Optional local PostgreSQL service for future PC setup (NOT started in Stage 4).
+# Usage on your local PC:
+#   docker compose -f backend/docker-compose.yml up -d
+# Ensure you set POSTGRES_PASSWORD in your local environment or backend/.env.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: powerwise-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-powerwise}
+      POSTGRES_USER: ${POSTGRES_USER:-powerwise}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
+    ports:
+      - "5432:5432"
+    volumes:
+      - powerwise_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-powerwise} -d ${POSTGRES_DB:-powerwise}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  powerwise_pgdata:

@@ -1,0 +1,25 @@
+# PowerWise Backend Runtime Dependencies (Stage 4 + Stage 5 Phase 1 — Free & Open Source)
+# Preserves exact scikit-learn and joblib versions used to train energy_forecast_v1.
+
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.32,<1.0
+pydantic>=2.9,<3.0
+pydantic-settings>=2.6,<3.0
+email-validator>=2.2,<3.0
+python-dotenv>=1.0,<2.0
+sqlalchemy>=2.0.36,<3.0
+alembic>=1.14,<2.0
+psycopg[binary]>=3.2,<4.0
+python-multipart>=0.0.12,<1.0
+PyJWT>=2.9,<3.0
+bcrypt>=4.2,<5.0
+
+# Stage 5 Phase 1 — Energy Consumption Forecasting ML Inference
+# Note: model.joblib references numpy._core.multiarray (NumPy 2.x required).
+numpy>=2.0,<3.0
+pandas>=2.2,<3.0
+scikit-learn==1.6.1
+joblib==1.6.0
+
+# PowerWise AI Advisor — Server-side Gemini Interactions API
+google-genai>=1.16,<3.0

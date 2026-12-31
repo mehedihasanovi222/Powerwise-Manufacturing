@@ -1,0 +1,8 @@
+{
+  "name": "PowerWise",
+  "description": "AI-Powered Energy Intelligence \u0026 Production Optimization Platform for Manufacturing SMEs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

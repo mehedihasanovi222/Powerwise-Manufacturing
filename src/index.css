@@ -1,0 +1,156 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-pw-canvas: #F5F6F5;
+  --color-pw-surface: #FFFFFF;
+  --color-pw-subtle: #F0F2F0;
+  --color-pw-border: #DCE0DC;
+  --color-pw-border-strong: #C5CCC6;
+
+  --color-pw-ink: #181C19;
+  --color-pw-ink-secondary: #49524C;
+  --color-pw-ink-muted: #606B63;
+
+  --color-pw-accent: #1B5E42;
+  --color-pw-accent-hover: #144732;
+  --color-pw-accent-soft: #ECF3EF;
+  --color-pw-accent-border: #BFD4C8;
+
+  --color-pw-warn: #A14A06;
+  --color-pw-warn-soft: #FDF5EC;
+  --color-pw-warn-border: #EED1B0;
+
+  --color-pw-danger: #991B1B;
+  --color-pw-danger-soft: #FBF1F1;
+  --color-pw-danger-border: #E6C1C1;
+
+  --color-pw-slate: #41515B;
+  --color-pw-teal: #1E6B6B;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-pw-canvas);
+    color: var(--color-pw-ink);
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    outline-color: var(--color-pw-accent);
+  }
+
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  @page {
+    size: auto;
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #181C19 !important;
+    overflow: visible !important;
+    height: auto !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+    overflow: visible !important;
+  }
+
+  .pw-print-modal-root {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    padding: 0 !important;
+    background: transparent !important;
+  }
+
+  .pw-print-modal-dialog {
+    max-width: 100% !important;
+    width: 100% !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  .pw-print-modal-body {
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 12px 0 0 !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  .print-page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+}
+
+.print-only {
+  display: none;
+}
