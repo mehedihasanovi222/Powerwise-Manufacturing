@@ -56,10 +56,10 @@ services:
       - key: ML_MAX_ARTIFACT_SIZE_BYTES
         value: "104857600"
       - key: ADVISOR_TIMEOUT_SECONDS
-        value: "30"
+        value: "45"
       - key: ADVISOR_MAX_HISTORY_TURNS
         value: "12"
       - key: ADVISOR_MAX_MESSAGE_CHARS
         value: "2000"
       - key: ADVISOR_MAX_OUTPUT_TOKENS
-        value: "1200"
+        value: "4096"

@@ -19,10 +19,12 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import re
+import time
 from typing import Any, Protocol
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -40,6 +42,7 @@ from app.models.energy import (
     Dataset,
     DemandLimit,
     ElectricityTariff,
+    EnergyRecord,
     EnergySource,
     Equipment,
 )
@@ -150,7 +153,27 @@ Strict Grounding & Safety Rules:
 5. Forecasting Model v1 (powerwise_energy_forecast_v1 / hist_gradient_boosting_1h_v1) is validated ONLY for one-step-ahead (next 1 hour, t+1) hourly forecasting. Always highlight this scope when interpreting a v1 ML forecast, and never claim recursive multi-horizon (72h, 7-day, 30-day) ML accuracy is validated.
 6. Ordinary energy consumption forecasts do NOT predict unplanned power outages or grid disruptions.
 7. Business impact comparisons in schedule runs are deterministic planning estimates, NOT realized financial actuals.
-8. Return concise, plain-language JSON matching the required schema strictly. Do not include markdown fences or extra commentary."""
+8. If the user sends a simple greeting or asks what you can do, respond warmly and briefly explaining how you can help analyze their PowerWise data — do not invent any company metrics, and mention plainly if no dataset or analysis data is available yet.
+9. Return concise, plain-language JSON matching the required schema strictly. Do not include markdown fences or extra commentary."""
+
+_SIMPLE_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|greetings|yo|thanks|thank\s+you|"
+    r"how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|help)\s*[!?.]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_simple_greeting(message: str) -> bool:
+    return bool(_SIMPLE_GREETING_RE.match((message or "").strip()))
+
+
+def _resolve_thinking_level(model: str, *, fast_greeting: bool = False) -> str | None:
+    lowered = (model or "").strip().lower()
+    if lowered in ("gemini-helium", "gemini-3.5-flash-lite") or "flash-lite" in lowered:
+        return "minimal" if fast_greeting else "low"
+    if any(tag in lowered for tag in ("gemini-4-", "gemini-3", "helium")):
+        return "low"
+    return None
 
 
 class AdvisorLLMClient(Protocol):
@@ -235,8 +258,9 @@ class StatelessConversationHistoryStore:
 class GeminiInteractionsClient:
     """Official google-genai SDK adapter using the stateless Interactions API."""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, *, default_thinking_level: str | None = None) -> None:
         self._api_key = api_key
+        self._default_thinking_level = default_thinking_level
 
     def generate_structured_json(
         self,
@@ -258,55 +282,180 @@ class GeminiInteractionsClient:
                 message="The backend AI Advisor SDK (google-genai) is not installed on this server.",
             ) from exc
 
-        try:
-            http_options = genai_types.HttpOptions(
-                timeout=int(timeout_seconds * 1000),
-            )
-            client = genai.Client(api_key=self._api_key, http_options=http_options)
-            interaction = client.interactions.create(
-                model=model,
-                input=prompt,
-                system_instruction=system_instruction,
-                response_format=response_schema,
-                generation_config={"max_output_tokens": max_output_tokens},
-                store=False,
-            )
-        except TimeoutError as exc:
-            raise PowerWiseAPIError(
-                status_code=504,
-                code="ADVISOR_TIMEOUT",
-                message="The AI Advisor timed out while generating a response. Please retry.",
-            ) from exc
-        except Exception as exc:
-            exc_name = type(exc).__name__.lower()
-            if "timeout" in exc_name:
-                raise PowerWiseAPIError(
-                    status_code=504,
-                    code="ADVISOR_TIMEOUT",
-                    message="The AI Advisor timed out while generating a response. Please retry.",
-                ) from exc
-            logger.warning("Gemini Interactions API call failed (%s).", type(exc).__name__)
-            raise PowerWiseAPIError(
-                status_code=502,
-                code="ADVISOR_UPSTREAM_ERROR",
-                message="The AI Advisor service could not complete the request right now.",
-            ) from exc
+        # Interactions API requires response_format to wrap JSON schema with type/mime_type/schema.
+        response_format: dict[str, Any] = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": response_schema,
+        }
+        generation_config: dict[str, Any] = {}
+        thinking_level = self._default_thinking_level or _resolve_thinking_level(model, fast_greeting=False)
+        if thinking_level:
+            generation_config["thinking_level"] = thinking_level
+        # On Gemini 3/4/Helium models, max_output_tokens includes thinking tokens; avoid tight caps.
+        if max_output_tokens and max_output_tokens >= 2048:
+            generation_config["max_output_tokens"] = max_output_tokens
 
-        raw_text = _extract_interaction_text(interaction)
-        return _parse_json_object(raw_text)
+        timeout_ms = max(1000, int(timeout_seconds * 1000))
+        deadline = time.monotonic() + timeout_seconds
+        last_exc: Exception | None = None
+
+        for attempt in range(2):
+            try:
+                remaining_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+                http_options = genai_types.HttpOptions(
+                    timeout=min(timeout_ms, remaining_ms),
+                )
+                client = genai.Client(api_key=self._api_key, http_options=http_options)
+                interaction = client.interactions.create(
+                    model=model,
+                    input=prompt,
+                    system_instruction=system_instruction,
+                    response_format=response_format,
+                    generation_config=generation_config or None,
+                    store=False,
+                )
+                raw_text = _extract_interaction_text(interaction)
+                return _parse_json_object(raw_text)
+            except PowerWiseAPIError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                mapped = _classify_gemini_error(exc, model=model)
+                # Retry once only for transient 5xx / network errors when budget remains.
+                if (
+                    attempt == 0
+                    and mapped.code == "ADVISOR_UPSTREAM_ERROR"
+                    and _is_retryable_gemini_error(exc)
+                    and (deadline - time.monotonic()) > 6.0
+                ):
+                    time.sleep(0.5)
+                    continue
+                raise mapped from exc
+
+        raise _classify_gemini_error(last_exc or RuntimeError("Unknown error"), model=model)
+
+
+def _extract_error_status_code(exc: Exception) -> int | None:
+    for attr in ("code", "status_code"):
+        raw = getattr(exc, attr, None)
+        if isinstance(raw, int):
+            return raw
+    response = getattr(exc, "response", None)
+    if response is not None:
+        raw_status = getattr(response, "status_code", None)
+        if isinstance(raw_status, int):
+            return raw_status
+    return None
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    status_code = _extract_error_status_code(exc)
+    if status_code in (500, 502, 503, 504):
+        return True
+    exc_name = type(exc).__name__.lower()
+    return any(tok in exc_name for tok in ("connecterror", "remoteprotocolerror", "networkerror"))
+
+
+def _classify_gemini_error(exc: Exception, *, model: str) -> PowerWiseAPIError:
+    exc_name = type(exc).__name__.lower()
+    exc_msg = str(exc or "").lower()
+    status_code = _extract_error_status_code(exc)
+
+    if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in exc_msg or "deadline_exceeded" in exc_msg:
+        logger.warning("Gemini Interactions API timed out (%s).", type(exc).__name__)
+        return PowerWiseAPIError(
+            status_code=504,
+            code="ADVISOR_TIMEOUT",
+            message="The AI Advisor timed out while generating a response. Please retry.",
+        )
+
+    if status_code in (401, 403) or any(
+        tok in exc_msg for tok in ("api_key_invalid", "invalid api key", "permission_denied", "unauthenticated")
+    ):
+        logger.warning("Gemini Interactions API authentication error (%s, status=%s).", type(exc).__name__, status_code)
+        return PowerWiseAPIError(
+            status_code=502,
+            code="ADVISOR_AUTH_ERROR",
+            message="The server's GEMINI_API_KEY was rejected by the Gemini API. Verify GEMINI_API_KEY on the backend.",
+        )
+
+    if status_code == 404 or "not_found" in exc_msg:
+        logger.warning("Gemini Interactions API model not found (%s, model=%s).", type(exc).__name__, model)
+        return PowerWiseAPIError(
+            status_code=502,
+            code="ADVISOR_MODEL_NOT_FOUND",
+            message=f"The configured Gemini model '{model}' was not found or is unavailable for the Interactions API.",
+        )
+
+    if status_code == 429 or "resource_exhausted" in exc_msg or "quota" in exc_msg:
+        logger.warning("Gemini Interactions API rate/quota limit (%s).", type(exc).__name__)
+        return PowerWiseAPIError(
+            status_code=429,
+            code="ADVISOR_RATE_LIMITED",
+            message="The AI Advisor hit a Gemini API rate or quota limit. Please retry shortly.",
+        )
+
+    if status_code == 400 or "invalid_argument" in exc_msg:
+        logger.warning("Gemini Interactions API invalid argument (%s, status=%s).", type(exc).__name__, status_code)
+        return PowerWiseAPIError(
+            status_code=502,
+            code="ADVISOR_UPSTREAM_ERROR",
+            message="The AI Advisor request was rejected by the Gemini API due to invalid request parameters.",
+        )
+
+    logger.warning("Gemini Interactions API call failed (%s, status=%s).", type(exc).__name__, status_code)
+    return PowerWiseAPIError(
+        status_code=502,
+        code="ADVISOR_UPSTREAM_ERROR",
+        message="The AI Advisor service could not complete the request right now.",
+    )
 
 
 def _extract_interaction_text(interaction: Any) -> str:
-    """Safely extract text output from a Gemini Interactions API response object."""
+    """Safely extract text output from a Gemini Interactions API response object (1.x and 2.x)."""
+    # 1. Modern google-genai 2.x convenience property (never a method).
+    output_text = getattr(interaction, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+
+    # 2. Modern google-genai 2.x steps list (collect all model_output text blocks).
+    steps = getattr(interaction, "steps", None)
+    if steps is None and isinstance(interaction, dict):
+        steps = interaction.get("steps")
+    if isinstance(steps, list):
+        chunks: list[str] = []
+        for step in steps:
+            step_type = step.get("type") if isinstance(step, dict) else getattr(step, "type", None)
+            if step_type != "model_output":
+                continue
+            content = step.get("content") if isinstance(step, dict) else getattr(step, "content", None)
+            if isinstance(content, list):
+                for part in content:
+                    part_type = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
+                    if part_type == "text":
+                        part_text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                        if isinstance(part_text, str) and part_text:
+                            chunks.append(part_text)
+        joined = "".join(chunks).strip()
+        if joined:
+            return joined
+
+    # 3. Legacy google-genai 1.x outputs list.
     outputs = getattr(interaction, "outputs", None)
+    if outputs is None and isinstance(interaction, dict):
+        outputs = interaction.get("outputs")
     if outputs:
         for item in outputs:
-            text = getattr(item, "text", None)
+            text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
             if isinstance(text, str) and text.strip():
                 return text
+
+    # 4. Direct text fallback.
     direct_text = getattr(interaction, "text", None)
     if isinstance(direct_text, str) and direct_text.strip():
         return direct_text
+
     raise PowerWiseAPIError(
         status_code=502,
         code="ADVISOR_UPSTREAM_ERROR",
@@ -376,14 +525,17 @@ def _truncate_text(value: str | None, limit: int = 300) -> str | None:
     return cleaned[:limit]
 
 
-def _default_llm_client(settings: Settings) -> AdvisorLLMClient:
+def _default_llm_client(settings: Settings, *, thinking_level: str | None = None) -> AdvisorLLMClient:
     if not settings.is_advisor_configured:
         raise PowerWiseAPIError(
             status_code=503,
             code="ADVISOR_NOT_CONFIGURED",
             message="The AI Advisor service is not configured on this server (missing GEMINI_API_KEY).",
         )
-    return GeminiInteractionsClient(api_key=settings.gemini_api_key.strip())
+    return GeminiInteractionsClient(
+        api_key=settings.gemini_api_key.strip(),
+        default_thinking_level=thinking_level,
+    )
 
 
 def get_advisor_status(settings: Settings | None = None) -> AdvisorStatusResponse:
@@ -497,20 +649,48 @@ def _build_grounded_context(
         data_sources_used.append("facility")
     facility_id = facility.id if facility is not None else None
 
-    # Dataset metadata (requires datasets:read or energy:read or analytics:read via referenced runs).
+    # Dataset metadata & validation quality summary (requires datasets:read or analytics:read).
     if dataset is not None:
         if "datasets:read" in perms or "analytics:read" in perms:
+            val_raw = dataset.validation_summary_json if isinstance(dataset.validation_summary_json, dict) else {}
+            raw_issues = val_raw.get("issues") if isinstance(val_raw.get("issues"), list) else []
             context["dataset"] = {
                 "name": dataset.name,
+                "category": dataset.category,
                 "energy_unit": dataset.energy_unit,
                 "record_count": dataset.record_count,
                 "review_status": dataset.review_status,
                 "period_start": _json_scalar(dataset.period_start),
                 "period_end": _json_scalar(dataset.period_end),
+                "validation_summary": {
+                    "status": val_raw.get("status"),
+                    "mapping_complete": val_raw.get("mappingComplete"),
+                    "analysis_ready": val_raw.get("analysisReady"),
+                    "valid_record_count": val_raw.get("validRecordCount"),
+                    "invalid_record_count": val_raw.get("invalidRecordCount"),
+                    "duplicate_rows_skipped": val_raw.get("duplicateRowsSkipped"),
+                    "missing_required_columns": val_raw.get("missingRequiredColumns"),
+                    "issues": [_truncate_text(str(item), 200) for item in raw_issues[:10] if str(item).strip()],
+                },
             }
             data_sources_used.append("dataset")
     else:
         unavailable_data.append("dataset_not_selected")
+
+    # 1b. Live SQL aggregation of persisted EnergyRecord rows for the selected dataset
+    #     (covers overview insights even when no EnergyAnalyticsSnapshot row exists).
+    if (
+        dataset is not None
+        and isinstance(db, Session)
+        and ("energy:read" in perms or "analytics:read" in perms)
+    ):
+        energy_summary_payload, missing_metrics = _compute_dataset_energy_summary(
+            db, org_id, facility_id=facility_id, dataset_id=dataset.id
+        )
+        if energy_summary_payload is not None:
+            context["dataset_energy_summary"] = energy_summary_payload
+            data_sources_used.append("energy_records_summary")
+        unavailable_data.extend(missing_metrics)
 
     # 2. Forecast run + bounded points (caller already holds analytics:read).
     if forecast_run is None:
@@ -935,8 +1115,158 @@ def _build_grounded_context(
     return context, sorted(set(data_sources_used)), sorted(set(unavailable_data)), facility_id
 
 
+def _build_lightweight_greeting_context(
+    db: Session,
+    ctx: OrganizationContext,
+    refs: AdvisorContextRefs,
+) -> tuple[dict[str, Any], list[str], list[str], str | None]:
+    """Validate any explicit refs strictly for tenant isolation without loading full analytics tables."""
+    org_id = ctx.organization.id
+    perms = ctx.permissions
+    facility: Facility | None = None
+    data_sources_used: list[str] = []
+    unavailable_data: list[str] = []
+
+    if refs.facility_id is not None:
+        facility = get_org_scoped_resource(db, Facility, refs.facility_id, org_id, resource_name="Facility")
+    if refs.dataset_id is not None:
+        ds = get_org_scoped_resource(db, Dataset, refs.dataset_id, org_id, resource_name="Dataset")
+        if facility is not None and ds.facility_id != facility.id:
+            raise PowerWiseAPIError(
+                status_code=400,
+                code="CONTEXT_FACILITY_MISMATCH",
+                message="Dataset does not belong to the specified facility.",
+            )
+    if refs.forecast_run_id is not None:
+        fr = get_org_scoped_resource(db, ForecastRun, refs.forecast_run_id, org_id, resource_name="Forecast run")
+        if facility is not None and fr.facility_id != facility.id:
+            raise PowerWiseAPIError(
+                status_code=400,
+                code="CONTEXT_FACILITY_MISMATCH",
+                message="Forecast run does not belong to the specified facility.",
+            )
+    if refs.anomaly_run_id is not None:
+        ar = get_org_scoped_resource(db, AnomalyRun, refs.anomaly_run_id, org_id, resource_name="Anomaly run")
+        if facility is not None and ar.facility_id != facility.id:
+            raise PowerWiseAPIError(
+                status_code=400,
+                code="CONTEXT_FACILITY_MISMATCH",
+                message="Anomaly run does not belong to the specified facility.",
+            )
+    if refs.schedule_run_id is not None:
+        if "scheduling:read" not in perms:
+            raise PowerWiseAPIError(
+                status_code=403,
+                code="INSUFFICIENT_PERMISSION",
+                message="You do not have permission to include schedule run data in Advisor context.",
+            )
+        sr = get_org_scoped_resource(db, ScheduleRun, refs.schedule_run_id, org_id, resource_name="Schedule run")
+        if facility is not None and sr.facility_id != facility.id:
+            raise PowerWiseAPIError(
+                status_code=400,
+                code="CONTEXT_FACILITY_MISMATCH",
+                message="Schedule run does not belong to the specified facility.",
+            )
+
+    context: dict[str, Any] = {
+        "organization_name": ctx.organization.name,
+        "role_code": ctx.role.code,
+        "greeting_mode": True,
+    }
+    if facility is not None:
+        context["facility"] = {"name": facility.name, "code": facility.code}
+        data_sources_used.append("facility")
+    return context, data_sources_used, unavailable_data, (facility.id if facility else None)
+
+
+def _compute_dataset_energy_summary(
+    db: Session,
+    organization_id: str,
+    *,
+    facility_id: str | None,
+    dataset_id: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Aggregate real persisted EnergyRecord metrics for a dataset without inventing missing values."""
+    from app.services.energy_service import get_energy_analytics_summary
+
+    summary = get_energy_analytics_summary(
+        db,
+        organization_id,
+        facility_id=facility_id,
+        dataset_id=dataset_id,
+    )
+    if summary.record_count <= 0:
+        return None, ["energy_records_summary"]
+
+    avg_demand_conds: list[Any] = [
+        EnergyRecord.organization_id == organization_id,
+        EnergyRecord.dataset_id == dataset_id,
+    ]
+    if facility_id is not None:
+        avg_demand_conds.append(EnergyRecord.facility_id == facility_id)
+    avg_demand_raw = db.scalar(select(func.avg(EnergyRecord.demand_kw)).where(*avg_demand_conds))
+    avg_demand_kw = round(float(avg_demand_raw), 4) if avg_demand_raw is not None else None
+
+    missing: list[str] = []
+    if summary.valid_energy_count == 0:
+        missing.append("energy_kwh_data")
+    if summary.valid_demand_count == 0:
+        missing.append("demand_kw_data")
+    if summary.valid_cost_count == 0:
+        missing.append("energy_cost_data")
+    if summary.valid_production_count == 0:
+        missing.append("production_output_data")
+
+    payload: dict[str, Any] = {
+        "record_count": summary.record_count,
+        "valid_energy_count": summary.valid_energy_count,
+        "missing_energy_count": max(0, summary.record_count - summary.valid_energy_count),
+        "total_energy_kwh": _json_scalar(summary.total_energy_kwh),
+        "avg_energy_kwh": _json_scalar(summary.avg_energy_kwh),
+        "min_energy_kwh": _json_scalar(summary.min_energy_kwh),
+        "max_energy_kwh": _json_scalar(summary.max_energy_kwh),
+        "valid_demand_count": summary.valid_demand_count,
+        "missing_demand_count": max(0, summary.record_count - summary.valid_demand_count),
+        "avg_demand_kw": avg_demand_kw,
+        "peak_demand_kw": _json_scalar(summary.peak_demand_kw),
+        "peak_demand_source": summary.peak_demand_source,
+        "valid_cost_count": summary.valid_cost_count,
+        "missing_cost_count": max(0, summary.record_count - summary.valid_cost_count),
+        "valid_tariff_count": summary.valid_tariff_count,
+        "total_energy_cost": _json_scalar(summary.total_energy_cost),
+        "avg_tariff_rate": _json_scalar(summary.avg_tariff_rate),
+        "cost_origin_counts": summary.cost_origin_counts,
+        "valid_production_count": summary.valid_production_count,
+        "missing_production_count": max(0, summary.record_count - summary.valid_production_count),
+        "total_production_output": _json_scalar(summary.total_production_output),
+        "energy_intensity_kwh_per_unit": _json_scalar(summary.energy_intensity_kwh_per_unit),
+        "energy_record_disruption_count": summary.energy_record_disruption_count,
+        "energy_record_disruption_minutes": _json_scalar(summary.energy_record_disruption_minutes),
+        "energy_record_backup_kwh": _json_scalar(summary.energy_record_backup_kwh),
+        "energy_record_backup_cost": _json_scalar(summary.energy_record_backup_cost),
+        "energy_record_downtime_minutes": _json_scalar(summary.energy_record_downtime_minutes),
+        "energy_record_lost_units": _json_scalar(summary.energy_record_lost_units),
+        "data_origin_counts": summary.data_origin_counts,
+    }
+    return payload, missing
+
+
 def _build_insight_prompt(insight_type: str, context: dict[str, Any]) -> str:
     payload = json.dumps(context, ensure_ascii=False)
+    if insight_type == "overview":
+        return (
+            "Generate a concise, grounded dataset analysis summary for a manufacturing operations manager. "
+            "Cover ONLY the metrics that are actually present in <VERIFIED_POWERWISE_DATA>, explicitly stating "
+            "when any metric is missing or unavailable (never invent values):\n"
+            "- Dataset name and record count\n"
+            "- Energy consumption summary (total, average, min/max if present)\n"
+            "- Average and peak demand (if present)\n"
+            "- Energy cost and tariff information (if present)\n"
+            "- Missing, rejected, duplicate, or invalid data information (if present)\n"
+            "- Detected anomalies (if an anomaly_run is present; otherwise state anomaly detection has not been run yet)\n"
+            "- Relevant operational concerns and practical recommendations backed by the available data.\n\n"
+            f"<VERIFIED_POWERWISE_DATA>\n{payload}\n</VERIFIED_POWERWISE_DATA>"
+        )
     return (
         f"Generate a proactive operational insight for insight_type='{insight_type}'. "
         "Explain the key prediction or analysis in simple plain language for a plant operations manager, "
@@ -950,16 +1280,30 @@ def _build_chat_prompt(
     message: str,
     history: list[AdvisorChatMessage],
     context: dict[str, Any],
+    *,
+    is_greeting: bool = False,
 ) -> str:
     payload = json.dumps(context, ensure_ascii=False)
     history_payload = json.dumps(
         [{"role": turn.role, "content": turn.content} for turn in history],
         ensure_ascii=False,
     )
+    if is_greeting:
+        return (
+            "The user sent a brief greeting or general help message. Reply politely and concisely in 1-3 "
+            "sentences introducing yourself as the PowerWise AI Advisor and noting you can explain uploaded "
+            "CSV datasets, forecasts, anomalies, costs, disruptions, and schedules once data is available. "
+            "Keep verified_facts and uncertainty_and_limitations empty unless directly present below.\n\n"
+            f"<VERIFIED_POWERWISE_DATA>\n{payload}\n</VERIFIED_POWERWISE_DATA>\n\n"
+            f"<CONVERSATION_HISTORY>\n{history_payload}\n</CONVERSATION_HISTORY>\n\n"
+            f"<USER_QUESTION>\n{message}\n</USER_QUESTION>"
+        )
     return (
         "Answer the user's question using ONLY the verified PowerWise data below. "
-        "Keep follow-up context consistent with prior conversation turns, and clearly note if any "
-        "requested data is missing.\n\n"
+        "If no dataset or analysis data is available yet, answer general operational questions cleanly "
+        "and explicitly state that organization-specific metrics are unavailable until a dataset is "
+        "uploaded and analyzed. Keep follow-up context consistent with prior conversation turns, and "
+        "clearly note if any requested data is missing.\n\n"
         f"<VERIFIED_POWERWISE_DATA>\n{payload}\n</VERIFIED_POWERWISE_DATA>\n\n"
         f"<CONVERSATION_HISTORY>\n{history_payload}\n</CONVERSATION_HISTORY>\n\n"
         f"<USER_QUESTION>\n{message}\n</USER_QUESTION>"
@@ -1056,12 +1400,15 @@ def generate_proactive_insight(
         db, ctx, payload.context_refs
     )
 
+    analytical_sources = {"energy_records_summary", "energy_analytics_snapshot", "forecast_run", "anomaly_run"}
     if not sources_used or (
         payload.insight_type == "forecast" and "forecast_run" not in sources_used
     ) or (
         payload.insight_type == "anomaly" and "anomaly_run" not in sources_used
     ) or (
         payload.insight_type == "schedule" and "schedule_run" not in sources_used
+    ) or (
+        payload.insight_type == "overview" and not (analytical_sources & set(sources_used))
     ):
         raise PowerWiseAPIError(
             status_code=422,
@@ -1073,7 +1420,8 @@ def generate_proactive_insight(
             details={"unavailable_data": unavailable_data, "data_sources_used": sources_used},
         )
 
-    client = llm_client or _default_llm_client(active_settings)
+    thinking_level = _resolve_thinking_level(active_settings.gemini_model, fast_greeting=False)
+    client = llm_client or _default_llm_client(active_settings, thinking_level=thinking_level)
     raw = client.generate_structured_json(
         model=active_settings.gemini_model,
         system_instruction=_GROUNDING_SYSTEM_INSTRUCTION,
@@ -1158,15 +1506,22 @@ def answer_advisor_chat(
         max_turns=active_settings.advisor_max_history_turns,
     )
 
-    context, sources_used, unavailable_data, facility_id = _build_grounded_context(
-        db, ctx, payload.context_refs
-    )
+    is_greeting = _is_simple_greeting(payload.message)
+    if is_greeting:
+        context, sources_used, unavailable_data, facility_id = _build_lightweight_greeting_context(
+            db, ctx, payload.context_refs
+        )
+    else:
+        context, sources_used, unavailable_data, facility_id = _build_grounded_context(
+            db, ctx, payload.context_refs
+        )
 
-    client = llm_client or _default_llm_client(active_settings)
+    thinking_level = _resolve_thinking_level(active_settings.gemini_model, fast_greeting=is_greeting)
+    client = llm_client or _default_llm_client(active_settings, thinking_level=thinking_level)
     raw = client.generate_structured_json(
         model=active_settings.gemini_model,
         system_instruction=_GROUNDING_SYSTEM_INSTRUCTION,
-        prompt=_build_chat_prompt(payload.message, bounded_history, context),
+        prompt=_build_chat_prompt(payload.message, bounded_history, context, is_greeting=is_greeting),
         response_schema=_CHAT_RESPONSE_SCHEMA,
         timeout_seconds=active_settings.advisor_timeout_seconds,
         max_output_tokens=active_settings.advisor_max_output_tokens,

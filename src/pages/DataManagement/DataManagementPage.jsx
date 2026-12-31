@@ -194,17 +194,18 @@ export function DataManagementPage() {
                   backendSyncStatus: 'uploaded',
                 };
 
-                const backendReady = backendDs.validation_summary_json?.analysis_ready !== false;
-                if (parsed.validation?.analysisReady !== false && backendReady) {
+                const backendMappingReady = backendDs.validation_summary_json?.mappingComplete !== false;
+                if (parsed.validation?.analysisReady !== false && backendMappingReady) {
                   try {
                     const ingestRes = await datasetService.ingestDataset(backendDs.id, {
                       source_energy_unit: 'auto',
                     });
+                    const importedTotal = ingestRes?.total_imported_records ?? ingestRes?.rows_imported ?? 0;
                     nextDataset = {
                       ...nextDataset,
-                      backendIngested: true,
-                      backendIngestedCount: ingestRes?.total_imported_records ?? ingestRes?.rows_imported ?? 0,
-                      backendSyncStatus: 'ingested',
+                      backendIngested: importedTotal > 0,
+                      backendIngestedCount: importedTotal,
+                      backendSyncStatus: importedTotal > 0 ? 'ingested' : 'uploaded',
                     };
                     pushToast(
                       `Uploaded and ingested ${ingestRes?.rows_imported ?? 0} record(s) to the backend database.`,
@@ -276,16 +277,17 @@ export function DataManagementPage() {
             backendSyncStatus: nextDataset.backendIngested ? 'ingested' : 'uploaded',
           };
 
-          const backendReady = updated?.validation_summary_json?.analysis_ready !== false;
-          if (!nextDataset.backendIngested && remapped.validation?.analysisReady !== false && backendReady) {
+          const backendMappingReady = updated?.validation_summary_json?.mappingComplete !== false;
+          if (!nextDataset.backendIngested && remapped.validation?.analysisReady !== false && backendMappingReady) {
             const ingestRes = await datasetService.ingestDataset(inspectedDataset.backendId, {
               source_energy_unit: 'auto',
             });
+            const importedTotal = ingestRes?.total_imported_records ?? ingestRes?.rows_imported ?? 0;
             nextDataset = {
               ...nextDataset,
-              backendIngested: true,
-              backendIngestedCount: ingestRes?.total_imported_records ?? ingestRes?.rows_imported ?? 0,
-              backendSyncStatus: 'ingested',
+              backendIngested: importedTotal > 0,
+              backendIngestedCount: importedTotal,
+              backendSyncStatus: importedTotal > 0 ? 'ingested' : 'uploaded',
             };
           }
           updateDataset(
@@ -625,22 +627,34 @@ export function DataManagementPage() {
           </StatusNotice>
         )}
 
-        {inspectedDataset && (
-          <AdvisorInsightCard
-            insightType="overview"
-            triggerKey={
-              inspectedDataset.backendId
-                ? `${inspectedDataset.id}:${inspectedDataset.backendId}:${inspectedDataset.backendIngestedCount || inspectedDataset.recordCount}`
-                : inspectedDataset.id
-            }
-            contextRefs={{
-              facility_id: inspectedDataset.backendFacilityId || activeFacilityId,
-              dataset_id: inspectedDataset.backendId,
-            }}
-            heading="AI Advisor — Uploaded Dataset Summary"
-            onAskFollowUp={outletContext.openAdvisor}
-          />
-        )}
+        {inspectedDataset && (() => {
+          const isBackendAnalyzed = Boolean(
+            inspectedDataset.backendId &&
+            inspectedDataset.backendIngested &&
+            (inspectedDataset.backendIngestedCount || 0) > 0
+          );
+          return (
+            <AdvisorInsightCard
+              insightType="overview"
+              triggerKey={
+                isBackendAnalyzed
+                  ? `${inspectedDataset.id}:${inspectedDataset.backendId}:${inspectedDataset.backendIngestedCount}`
+                  : inspectedDataset.id
+              }
+              contextRefs={{
+                facility_id: inspectedDataset.backendFacilityId || activeFacilityId,
+                dataset_id: isBackendAnalyzed ? inspectedDataset.backendId : undefined,
+              }}
+              unavailableMessage={
+                inspectedDataset.backendId && !isBackendAnalyzed
+                  ? 'This CSV file was uploaded, but its records have not yet been validated and ingested into the database. Complete column mapping and ingestion before an automatic AI dataset summary can be generated.'
+                  : null
+              }
+              heading="AI Advisor — Uploaded Dataset Summary"
+              onAskFollowUp={outletContext.openAdvisor}
+            />
+          );
+        })()}
 
         {/* Data Quality Summary */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-3">

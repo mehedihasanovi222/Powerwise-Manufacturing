@@ -6,7 +6,7 @@ import {
   ServiceUnavailableError,
 } from './api.js';
 
-const ADVISOR_TIMEOUT_MS = 35000;
+const ADVISOR_TIMEOUT_MS = 55000;
 export const MAX_STATELESS_HISTORY_TURNS = 12;
 
 function requireAdvisorPath(suffix, explicitOrgId = null) {

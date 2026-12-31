@@ -80,10 +80,10 @@ class Settings(BaseSettings):
     # PowerWise AI Advisor settings — Gemini API key MUST remain strictly server-side.
     gemini_api_key: str = ""
     gemini_model: str = "gemini-helium"
-    advisor_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
+    advisor_timeout_seconds: float = Field(default=45.0, gt=0.0, le=120.0)
     advisor_max_history_turns: int = Field(default=12, ge=1, le=30)
     advisor_max_message_chars: int = Field(default=2000, ge=100, le=8000)
-    advisor_max_output_tokens: int = Field(default=1200, ge=128, le=4096)
+    advisor_max_output_tokens: int = Field(default=4096, ge=128, le=8192)
 
     @field_validator("api_v1_prefix")
     @classmethod

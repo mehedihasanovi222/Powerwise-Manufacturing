@@ -63,8 +63,13 @@ from app.schemas.advisor import (
 )
 from app.services import advisor_service
 from app.services.advisor_service import (
+    GeminiInteractionsClient,
     StatelessConversationHistoryStore,
+    _classify_gemini_error,
+    _extract_interaction_text,
+    _is_simple_greeting,
     _parse_json_object,
+    _resolve_thinking_level,
     answer_advisor_chat,
     generate_proactive_insight,
     get_advisor_status,
@@ -826,3 +831,280 @@ def test_chat_api_passes_message_limit_and_validates_explicit_schedule_permissio
     )
     assert res2.status_code == 422
     assert res2.json()["error"]["code"] == "ADVISOR_MESSAGE_TOO_LONG"
+
+
+def test_simple_greeting_uses_lightweight_context_without_analysis_data() -> None:
+    db, data = _seed_world()
+    db.datasets.clear()
+    db.forecast_runs.clear()
+    db.anomaly_runs.clear()
+    db.schedule_runs.clear()
+    db.tariffs.clear()
+    db.disruptions.clear()
+    db.orders.clear()
+
+    fake_llm = _FakeAdvisorLLMClient(
+        response={
+            "answer": "Hi! I'm the PowerWise AI Advisor. Upload and analyze a CSV dataset to unlock plant-specific insights.",
+            "verified_facts": [],
+            "suggestions": ["Upload an energy CSV on Data Management and apply ingestion."],
+            "uncertainty_and_limitations": [],
+            "follow_up_prompts": ["What CSV columns does PowerWise support?"],
+        }
+    )
+    settings = Settings(gemini_api_key=TEST_GEMINI_KEY)
+
+    reply = answer_advisor_chat(
+        db,  # type: ignore[arg-type]
+        data["ctx"],
+        AdvisorChatRequest(message="Hi"),
+        settings=settings,
+        llm_client=fake_llm,
+    )
+    assert reply.answer.startswith("Hi!")
+    assert reply.history_storage_mode == "stateless"
+    sent_prompt = fake_llm.calls[0]["prompt"]
+    assert '"greeting_mode": true' in sent_prompt
+    assert "Industrial TOU" not in sent_prompt
+    assert "dataset_energy_summary" not in sent_prompt
+    assert "unavailable_data" not in sent_prompt
+    assert _is_simple_greeting("Hi") is True
+    assert _is_simple_greeting("Hello!") is True
+    assert _is_simple_greeting("What is my peak demand?") is False
+    assert _resolve_thinking_level("gemini-helium", fast_greeting=True) == "minimal"
+    assert _resolve_thinking_level("gemini-helium", fast_greeting=False) == "low"
+
+
+def test_simple_greeting_still_enforces_tenant_isolation_and_rbac() -> None:
+    db, data = _seed_world(role_permissions=["analytics:read"])
+    fake_llm = _FakeAdvisorLLMClient()
+    settings = Settings(gemini_api_key=TEST_GEMINI_KEY)
+
+    with pytest.raises(PowerWiseAPIError) as exc_tenant:
+        answer_advisor_chat(
+            db,  # type: ignore[arg-type]
+            data["ctx"],
+            AdvisorChatRequest(message="Hello", context_refs={"dataset_id": data["ds_b"].id}),
+            settings=settings,
+            llm_client=fake_llm,
+        )
+    assert exc_tenant.value.status_code == 404
+    assert exc_tenant.value.code == "RESOURCE_NOT_FOUND"
+
+    with pytest.raises(PowerWiseAPIError) as exc_rbac:
+        answer_advisor_chat(
+            db,  # type: ignore[arg-type]
+            data["ctx"],
+            AdvisorChatRequest(message="Hi", context_refs={"schedule_run_id": data["sched_a"].id}),
+            settings=settings,
+            llm_client=fake_llm,
+        )
+    assert exc_rbac.value.status_code == 403
+    assert exc_rbac.value.code == "INSUFFICIENT_PERMISSION"
+    assert fake_llm.calls == []
+
+
+def test_overview_insight_requires_persisted_analytical_data() -> None:
+    db, data = _seed_world()
+    # Dataset exists as metadata only (uploaded, not yet ingested, no runs).
+    data["ds_a"].record_count = 0
+    db.forecast_runs.clear()
+    db.anomaly_runs.clear()
+    db.snapshots.clear()
+
+    fake_llm = _FakeAdvisorLLMClient()
+    settings = Settings(gemini_api_key=TEST_GEMINI_KEY)
+
+    with pytest.raises(PowerWiseAPIError) as exc_info:
+        generate_proactive_insight(
+            db,  # type: ignore[arg-type]
+            data["ctx"],
+            AdvisorInsightRequest(
+                insight_type="overview",
+                context_refs={"dataset_id": data["ds_a"].id},
+            ),
+            settings=settings,
+            llm_client=fake_llm,
+        )
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "ADVISOR_DATA_UNAVAILABLE"
+    assert fake_llm.calls == []
+
+
+def test_overview_insight_includes_validation_summary_and_energy_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    db, data = _seed_world()
+    data["ds_a"].validation_summary_json = {
+        "status": "valid_with_warnings",
+        "mappingComplete": True,
+        "analysisReady": True,
+        "validRecordCount": 8750,
+        "invalidRecordCount": 10,
+        "duplicateRowsSkipped": 3,
+        "missingRequiredColumns": [],
+        "issues": ["10 rows had invalid numeric demand values."],
+    }
+
+    # Simulate persisted EnergyRecord aggregation returned by live SQL query.
+    monkeypatch.setattr(advisor_service, "Session", AdvisorFakeSession)
+    monkeypatch.setattr(
+        advisor_service,
+        "_compute_dataset_energy_summary",
+        lambda _db, _org_id, *, facility_id, dataset_id: (
+            {
+                "record_count": 8750,
+                "total_energy_kwh": 912500.0,
+                "avg_energy_kwh": 104.29,
+                "avg_demand_kw": 98.4,
+                "peak_demand_kw": 210.0,
+                "total_energy_cost": 127750.0,
+                "avg_tariff_rate": 0.14,
+            },
+            [],
+        ),
+    )
+
+    fake_llm = _FakeAdvisorLLMClient(
+        response={
+            "title": "Dataset Analysis Summary",
+            "plain_language_summary": "steel_hourly_2018.csv contains 8760 rows with 10 invalid rows flagged.",
+            "verified_facts": ["Total energy consumption is 912,500 kWh with peak demand of 210 kW."],
+            "recommendations": [
+                {
+                    "action": "Inspect the 210 kW spike and clean the 10 invalid rows.",
+                    "rationale": "High deviation score of 3.4 detected by z-score engine.",
+                    "basis": "anomaly_run",
+                    "priority": "high",
+                }
+            ],
+            "implications": {
+                "energy": "Peak observed demand reached 210 kW.",
+                "cost": "Industrial TOU peak rate is $0.22/kWh.",
+                "production": "Review Roll Batch 101 before next peak window.",
+            },
+            "uncertainty_and_limitations": ["Verify sensor calibration for flagged rows."],
+        }
+    )
+    settings = Settings(gemini_api_key=TEST_GEMINI_KEY)
+
+    res = generate_proactive_insight(
+        db,  # type: ignore[arg-type]
+        data["ctx"],
+        AdvisorInsightRequest(
+            insight_type="overview",
+            context_refs={"dataset_id": data["ds_a"].id},
+        ),
+        settings=settings,
+        llm_client=fake_llm,
+    )
+    assert res.insight_type == "overview"
+    prompt = fake_llm.calls[0]["prompt"]
+    assert "steel_hourly_2018.csv" in prompt
+    assert '"invalid_record_count": 10' in prompt
+    assert '"duplicate_rows_skipped": 3' in prompt
+    assert "10 rows had invalid numeric demand values." in prompt
+    assert '"total_energy_kwh": 912500.0' in prompt
+    assert '"avg_demand_kw": 98.4' in prompt
+    assert '"peak_demand_kw": 210.0' in prompt
+    assert '"total_energy_cost": 127750.0' in prompt
+    assert "energy_records_summary" in res.data_sources_used
+    assert "anomaly_run" in res.data_sources_used
+
+
+def test_extract_interaction_text_supports_output_text_steps_outputs_and_text() -> None:
+    from types import SimpleNamespace
+
+    # 1. google-genai 2.x output_text property
+    assert _extract_interaction_text(SimpleNamespace(output_text='{"answer":"from output_text"}')) == '{"answer":"from output_text"}'
+
+    # 2. google-genai 2.x steps list with model_output
+    stepped = SimpleNamespace(
+        output_text=None,
+        steps=[
+            {"type": "thought", "content": [{"type": "text", "text": "internal"}]},
+            {"type": "model_output", "content": [{"type": "text", "text": '{"answer":'}, {"type": "text", "text": '"from steps"}'}]},
+        ],
+    )
+    assert _extract_interaction_text(stepped) == '{"answer":"from steps"}'
+
+    # 3. Legacy outputs list
+    legacy = SimpleNamespace(output_text=None, steps=None, outputs=[SimpleNamespace(text='{"answer":"from outputs"}')])
+    assert _extract_interaction_text(legacy) == '{"answer":"from outputs"}'
+
+    # 4. Direct text fallback
+    direct = SimpleNamespace(output_text=None, steps=None, outputs=None, text='{"answer":"from text"}')
+    assert _extract_interaction_text(direct) == '{"answer":"from text"}'
+
+    # 5. Empty response raises 502
+    with pytest.raises(PowerWiseAPIError) as exc_info:
+        _extract_interaction_text(SimpleNamespace(output_text="", steps=[], outputs=[], text=""))
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "ADVISOR_UPSTREAM_ERROR"
+
+
+def test_gemini_interactions_client_payload_and_error_classification(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types as py_types
+
+    captured: dict[str, Any] = {}
+
+    class _FakeHttpOptions:
+        def __init__(self, *, timeout: int) -> None:
+            self.timeout = timeout
+            captured["http_timeout_ms"] = timeout
+
+    class _FakeInteractions:
+        def create(self, **kwargs: Any) -> Any:
+            captured["create_kwargs"] = kwargs
+            return py_types.SimpleNamespace(output_text='{"answer": "ok"}')
+
+    class _FakeGenAIClient:
+        def __init__(self, *, api_key: str, http_options: Any) -> None:
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+            self.interactions = _FakeInteractions()
+
+    fake_genai_types = py_types.ModuleType("google.genai.types")
+    fake_genai_types.HttpOptions = _FakeHttpOptions  # type: ignore[attr-defined]
+    fake_genai = py_types.ModuleType("google.genai")
+    fake_genai.Client = _FakeGenAIClient  # type: ignore[attr-defined]
+    fake_genai.types = fake_genai_types  # type: ignore[attr-defined]
+    fake_google = py_types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_genai_types)
+
+    client = GeminiInteractionsClient(api_key=TEST_GEMINI_KEY, default_thinking_level="minimal")
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    parsed = client.generate_structured_json(
+        model="gemini-helium",
+        system_instruction="sys",
+        prompt="Hi",
+        response_schema=schema,
+        timeout_seconds=45.0,
+        max_output_tokens=4096,
+    )
+    assert parsed == {"answer": "ok"}
+    kwargs = captured["create_kwargs"]
+    assert kwargs["store"] is False
+    assert kwargs["response_format"] == {"type": "text", "mime_type": "application/json", "schema": schema}
+    assert kwargs["generation_config"] == {"thinking_level": "minimal", "max_output_tokens": 4096}
+    assert captured["http_timeout_ms"] == 45000
+
+    # Verify error classification never leaks secrets
+    class _StatusErr(Exception):
+        def __init__(self, code: int, msg: str) -> None:
+            super().__init__(msg)
+            self.code = code
+
+    assert _classify_gemini_error(TimeoutError("deadline"), model="gemini-helium").code == "ADVISOR_TIMEOUT"
+    auth_err = _classify_gemini_error(_StatusErr(401, f"API_KEY_INVALID {TEST_GEMINI_KEY}"), model="gemini-helium")
+    assert auth_err.code == "ADVISOR_AUTH_ERROR"
+    assert TEST_GEMINI_KEY not in auth_err.message
+    assert _classify_gemini_error(_StatusErr(404, "NOT_FOUND"), model="gemini-helium").code == "ADVISOR_MODEL_NOT_FOUND"
+    rate_err = _classify_gemini_error(_StatusErr(429, "RESOURCE_EXHAUSTED"), model="gemini-helium")
+    assert rate_err.status_code == 429
+    assert rate_err.code == "ADVISOR_RATE_LIMITED"
+    assert _classify_gemini_error(_StatusErr(400, "INVALID_ARGUMENT"), model="gemini-helium").code == "ADVISOR_UPSTREAM_ERROR"
+

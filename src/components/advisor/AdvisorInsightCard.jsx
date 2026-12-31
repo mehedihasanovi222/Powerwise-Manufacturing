@@ -38,6 +38,7 @@ export function AdvisorInsightCard({
   contextRefs = {},
   heading = 'AI Advisor Explanation',
   onAskFollowUp = null,
+  unavailableMessage = null,
 }) {
   const { isAuthenticated, activeOrganizationId } = useAuth();
   const [insight, setInsight] = useState(null);
@@ -178,9 +179,13 @@ export function AdvisorInsightCard({
           variant="info"
           title="Saved backend record required for AI explanation"
         >
-          This {insightType} result is currently only in your browser session. Ensure an active
-          facility is selected and the dataset/run is saved to the backend database before the AI
-          Advisor can explain it.
+          {unavailableMessage || (
+            <>
+              This {insightType} result is currently only in your browser session. Ensure an active
+              facility is selected and the dataset/run is saved to the backend database before the AI
+              Advisor can explain it.
+            </>
+          )}
         </StatusNotice>
       ) : loading ? (
         <div className="flex items-center gap-2.5 text-xs text-pw-ink-secondary py-2" role="status">
